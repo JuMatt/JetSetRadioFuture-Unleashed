@@ -257,6 +257,16 @@ static void manual_sub_001A308E(void)
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+#if defined(__ANDROID__)
+    /* Every indirect call asks here first, and nearly every one is told no
+     * after a search of both tables: 6% of the game's thread in 99th Street.
+     * The answer for an address never changes, so a no is remembered (one
+     * word each, so threads need no lock; 0 is no address). Android only, as
+     * measured there. */
+    static uint32_t none[4096];
+    uint32_t *seen = &none[(xbox_va ^ (xbox_va >> 12)) & 4095u];
+    if (xbox_va && __atomic_load_n(seen, __ATOMIC_RELAXED) == xbox_va) return (recomp_func_t)0;
+#endif
     /*
      * TODO: Add your overrides here. Examples:
      *
@@ -289,6 +299,9 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
         }
     }
 
+#if defined(__ANDROID__)
+    __atomic_store_n(seen, xbox_va, __ATOMIC_RELAXED);
+#endif
     (void)xbox_va;
     return (recomp_func_t)0;
 }
@@ -2431,13 +2444,80 @@ void sub_0013AA80(void)
  * and it is woken once more for the new DMA_PUT. RECOMP_NV2A_KICK=0 = old. */
 extern void xbox_nv2a_kick(void);
 extern void xbox_nv2a_hurry(int on);
+extern int  xbox_nv2a_async(void);
 extern void sub_001912A0_gen(void);
+extern void sub_00191270_gen(void);
 void sub_001912A0(void)
 {
+    if (xbox_nv2a_async()) {
+        /* KickOff without the wait (xbox_nv2a_async, xbox_memory_layout.c).
+         * Its usual way through, statement for statement, with a barrier
+         * where the flush was: what it wrote into the push buffer is there
+         * before PUT says so. The other way (flag 0x2000 at +8) has no flush
+         * and stays the game's own. */
+        uint8_t *m = (uint8_t *)g_xbox_mem_offset;
+        uint32_t dev = g_ecx, flags = *(uint32_t *)(m + dev + 8);
+        if (!(flags & 0x2000u) && *(uint32_t *)(m + 0x0019DED0u) == 0) {
+            uint32_t at = *(uint32_t *)(m + ((flags & 4u) ? dev + 0x35Cu : dev));
+            uint32_t chan = *(uint32_t *)(m + dev + 0x2264u);
+            __atomic_store_n((uint32_t *)(m + chan + 0x40u), at & 0x3FFFFFFu, __ATOMIC_RELEASE);
+            *(uint32_t *)(m + dev + 0x2Cu) = at;
+            g_eax = 0;                  /* [0x19DED0], as it leaves it */
+            g_ecx = dev;
+            g_edx = dev;
+            g_esp += 4;
+            xbox_nv2a_kick();
+            return;
+        }
+    }
     xbox_nv2a_hurry(1);
     sub_001912A0_gen();
     xbox_nv2a_hurry(0);
     xbox_nv2a_kick();
+}
+
+/* ---- sub_00191440: D3D's wait for a fence (BlockOnTime) --------------------
+ *
+ * Argument 1 is the fence, +0x34 of the device points at the semaphore the GPU
+ * writes and +0x30 is the next one to hand out. Asked about that one itself,
+ * D3D puts it into the push buffer and kicks (sub_00191390, flags 0) before it
+ * waits: so does this. */
+extern void xbox_nv2a_fence_wait(const uint32_t *sem, uint32_t now, uint32_t t);
+extern void sub_00191390(void);
+extern void sub_00191440_gen(void);
+void sub_00191440(void)
+{
+    if (xbox_nv2a_async()) {
+        uint8_t *m = (uint8_t *)g_xbox_mem_offset;
+        uint32_t dev = *(uint32_t *)(m + 0x0019DCE0u), t = GARG(1);
+        if (t == *(uint32_t *)(m + dev + 0x30u)) {
+            g_esp -= 4; *(uint32_t *)(m + g_esp) = 0;
+            g_esp -= 4; *(uint32_t *)(m + g_esp) = 0x0019146Fu;
+            sub_00191390();                     /* stdcall: takes its argument off */
+        }
+        xbox_nv2a_fence_wait((const uint32_t *)(m + *(uint32_t *)(m + dev + 0x34u)),
+                             *(uint32_t *)(m + dev + 0x30u), t);
+    }
+    sub_00191440_gen();
+}
+
+/* ---- sub_00191270: the flush alone -----------------------------------------
+ *
+ * KickOff's first half, for writes into a push buffer already handed over
+ * (the make-space path marks the point it waits for that way): set the flush
+ * bit, spin until it clears. A barrier does what it is for. */
+void sub_00191270(void)
+{
+    if (xbox_nv2a_async()) {
+        uint8_t *m = (uint8_t *)g_xbox_mem_offset;
+        uint32_t regs = *(uint32_t *)(m + *(uint32_t *)(m + 0x0019DCE0u) + 0x2268u);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        g_eax = regs;
+        g_ecx = *(uint32_t *)(m + regs + 0x100410u) | 0x10000u;
+        g_esp += 4;
+        return;
+    }
+    sub_00191270_gen();
 }
 
 /* ---- sub_00194210: D3D's PGRAPH interrupt handler --------------------------

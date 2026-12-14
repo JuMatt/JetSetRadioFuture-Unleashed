@@ -1364,12 +1364,174 @@ static void set_consts(uint32_t draw_layout, uint32_t const_mask,
     }
 }
 
+/* The first vertex of what glx_draw draws: where the ring below put it. */
+static GLint g_draw_first;
+
+#if defined(NV2A_GLES)
+/*
+ * The vertices of one draw, streamed (OpenGL ES: Android).
+ *
+ * A draw the vertex cache does not keep hands its vertices over with it. That
+ * was a glBufferData a draw: the driver finds new memory for the buffer every
+ * time and lets the old go when the GPU is done with it. A desktop driver
+ * makes light work of that; on a phone it is one of the dearest calls there
+ * is, and 99th Street's first square makes three hundred a frame.
+ *
+ * So they go one after another into one buffer, used as a ring: a draw names
+ * its first vertex, nothing is made and nothing is waited for. The ring is in
+ * RING_PARTS parts with a fence behind each, set as writing moves on from it;
+ * coming round to one again waits on its fence, which is long signalled
+ * unless the GPU is a whole ring behind.
+ *
+ * The buffer stays mapped (EXT_buffer_storage, which phones' drivers have) and
+ * a draw's vertices are a memcpy. Without the extension it is a glBufferData a
+ * draw, as before: mapping a range for each was no faster where it was tried
+ * (the Android emulator's own driver: 22 fps against 24). Each vertex layout
+ * has a vertex array of its own, whose pointers into the ring never change.
+ *
+ * RECOMP_GL_STREAM=0: a glBufferData a draw; 1: the ring, a range mapped for
+ * each draw, whatever the driver has.
+ */
+#define RING_BYTES  (8u << 20)
+#define RING_PARTS  8u
+#define RING_PART   (RING_BYTES / RING_PARTS)
+#define RING_VAOS   32u
+#ifndef GL_MAP_PERSISTENT_BIT_EXT
+#  define GL_MAP_PERSISTENT_BIT_EXT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT_EXT
+#  define GL_MAP_COHERENT_BIT_EXT   0x0080
+#endif
+static struct {
+    int      on;                        /* 0 not asked yet, 1 on, -1 off */
+    GLuint   buf;
+    uint8_t *map;                       /* the whole ring, where it stays mapped */
+    uint32_t at;                        /* the next free byte */
+    GLsync   fence[RING_PARTS];
+    struct { GLuint vao; uint32_t layout; int laid_out; } va[RING_VAOS];
+    unsigned long draws, waits, big;
+} g_ring;
+
+static int ring_on(void)
+{
+    const char *e, *ext;
+    int persist;
+    if (g_ring.on) return g_ring.on > 0;
+    g_ring.on = -1;
+    e = getenv("RECOMP_GL_STREAM");
+    if (e && atoi(e) == 0) return 0;
+    persist = !(e && atoi(e) == 1);
+    glGenBuffers(1, &g_ring.buf);
+    if (!g_ring.buf) return 0;
+    glBindBuffer(GL_ARRAY_BUFFER, g_ring.buf);
+    ext = (const char *)glGetString(GL_EXTENSIONS);
+    if (persist && ext && strstr(ext, "GL_EXT_buffer_storage")) {
+        typedef void (GL_APIENTRY *StorageFn)(GLenum, GLsizeiptr, const void *, GLbitfield);
+        StorageFn storage = (StorageFn)SDL_GL_GetProcAddress("glBufferStorageEXT");
+        const GLbitfield f = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
+        if (storage) {
+            storage(GL_ARRAY_BUFFER, RING_BYTES, NULL, f);
+            g_ring.map = (uint8_t *)glMapBufferRange(GL_ARRAY_BUFFER, 0, RING_BYTES, f);
+            if (!g_ring.map) {
+                /* Its storage cannot be given again: another buffer. */
+                glDeleteBuffers(1, &g_ring.buf);
+                glGenBuffers(1, &g_ring.buf);
+                if (!g_ring.buf) return 0;
+                glBindBuffer(GL_ARRAY_BUFFER, g_ring.buf);
+            }
+        }
+    }
+    if (!g_ring.map) {
+        if (persist) {
+            glDeleteBuffers(1, &g_ring.buf);
+            g_ring.buf = 0;
+            fprintf(stderr, "  [GL] no EXT_buffer_storage: vertices sent a draw at a time\n");
+            return 0;
+        }
+        glBufferData(GL_ARRAY_BUFFER, RING_BYTES, NULL, GL_DYNAMIC_DRAW);
+    }
+    g_ring.on = 1;
+    fprintf(stderr, "  [GL] vertices streamed through a ring of %u MB, %s\n", RING_BYTES >> 20,
+            g_ring.map ? "left mapped" : "mapped a draw at a time");
+    return 1;
+}
+
+/* nbytes of vertices into the ring: the number of the first one, or -1 when
+ * they have to go the other way. */
+static GLint ring_put(const float *v, uint32_t nbytes, uint32_t stride)
+{
+    uint32_t at, part = g_ring.at / RING_PART, p;
+    if (!nbytes || !stride || nbytes + stride > RING_PART) { g_ring.big++; return -1; }
+    /* At a whole number of vertices from the start, all in one part. */
+    at = (g_ring.at + stride - 1) / stride * stride;
+    if (at / RING_PART != part || (at + nbytes - 1) / RING_PART != part) {
+        p = (part + 1) % RING_PARTS;
+        at = (p * RING_PART + stride - 1) / stride * stride;
+        if (g_ring.fence[part]) glDeleteSync(g_ring.fence[part]);
+        g_ring.fence[part] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (g_ring.fence[p]) {
+            GLenum r = glClientWaitSync(g_ring.fence[p], 0, 0);
+            if (r == GL_TIMEOUT_EXPIRED) {
+                g_ring.waits++;
+                do r = glClientWaitSync(g_ring.fence[p], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000u);
+                while (r == GL_TIMEOUT_EXPIRED);
+            }
+            glDeleteSync(g_ring.fence[p]);
+            g_ring.fence[p] = NULL;
+        }
+    }
+    if (g_ring.map) {
+        memcpy(g_ring.map + at, v, nbytes);
+    } else {
+        void *d;
+        glBindBuffer(GL_ARRAY_BUFFER, g_ring.buf);
+        d = glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)at, (GLsizeiptr)nbytes,
+                             GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (!d) return -1;
+        memcpy(d, v, nbytes);
+        if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return -1;
+    }
+    g_ring.at = at + nbytes;
+    if (g_ring.at >= (at / RING_PART + 1) * RING_PART) g_ring.at = (at / RING_PART + 1) * RING_PART - 1;
+    g_ring.draws++;
+    return (GLint)(at / stride);
+}
+
+/* The vertex array of a layout, its pointers into the ring. */
+static void ring_bind(uint32_t layout, uint32_t stride_floats, const int attr_at[16])
+{
+    uint32_t i = (layout ^ (layout >> 15)) % RING_VAOS;
+    if (!g_ring.va[i].vao) glGenVertexArrays(1, &g_ring.va[i].vao);
+    glBindVertexArray(g_ring.va[i].vao);
+    if (!g_ring.va[i].laid_out || g_ring.va[i].layout != layout) {
+        glBindBuffer(GL_ARRAY_BUFFER, g_ring.buf);
+        set_pointers(stride_floats, attr_at);
+        g_ring.va[i].layout = layout;
+        g_ring.va[i].laid_out = 1;
+    }
+}
+#endif
+
 static void glx_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
                          const int attr_at[16], uint32_t const_mask,
                          const float const_attr[16][4])
 {
     uint32_t layout;
 
+    g_draw_first = 0;
+#if defined(NV2A_GLES)
+    if (ring_on()) {
+        GLint first = ring_put(v, nverts * stride_floats * (uint32_t)sizeof(float),
+                               stride_floats * (uint32_t)sizeof(float));
+        if (first >= 0) {
+            layout = layout_of(stride_floats, attr_at);
+            ring_bind(layout, stride_floats, attr_at);
+            set_consts(layout * 65599u + const_mask, const_mask, const_attr);
+            g_draw_first = first;
+            return;
+        }
+    }
+#endif
     glBindVertexArray(g_vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
     glBufferData(GL_ARRAY_BUFFER,
@@ -1470,6 +1632,7 @@ static void glx_vbuf_bind(uint32_t h, uint32_t stride_floats, const int attr_at[
 {
     uint32_t layout;
     if (!vb_ok(h)) return;
+    g_draw_first = 0;
     layout = layout_of(stride_floats, attr_at);
     glBindVertexArray(g_vb[h - 1].vao);
     if (!g_vb[h - 1].laid_out || g_vb[h - 1].layout != layout) {
@@ -1498,7 +1661,7 @@ static GLenum gl_prim_of(int p)
 
 static void glx_draw(int prim, uint32_t count)
 {
-    glDrawArrays(gl_prim_of(prim), 0, (GLsizei)count);
+    glDrawArrays(gl_prim_of(prim), g_draw_first, (GLsizei)count);
     if (g_cur_rt) g_rt[g_cur_rt - 1].drawn = 1;
 }
 
@@ -1593,6 +1756,11 @@ static void glx_present(uint32_t rt, uint32_t pw, uint32_t ph)
 
 static void glx_report(void)
 {
+#if defined(NV2A_GLES)
+    if (g_ring.on > 0)
+        fprintf(stderr, "  [GL] vertex ring: %lu draws through it, %lu waits for the GPU, "
+                        "%lu draws too big for it\n", g_ring.draws, g_ring.waits, g_ring.big);
+#endif
     if (g_copies)
         fprintf(stderr, "  [GL] %d copies of a surface sampled while drawn into\n", g_copies);
     if (g_resolves)

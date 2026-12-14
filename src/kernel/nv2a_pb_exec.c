@@ -1484,7 +1484,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                             s_sem_handle, s_sem_base, ok ? "" : " (RAMHT lookup failed, assuming 0)"); fflush(stderr); }
                 va = dma_resolve(s_sem_base + s_sem_offset);
                 if (va >= 0x1000u && va + 4 <= 0xFFFFFFFCu)
-                    *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = param;
+                    /* Released: what the draws before it read is read by now
+                     * (xbox_nv2a_async, xbox_memory_layout.c). */
+                    __atomic_store_n((uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va), param,
+                                     __ATOMIC_RELEASE);
+                { extern void xbox_nv2a_fence_written(void); xbox_nv2a_fence_written(); }
             }
         }
     }

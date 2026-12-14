@@ -82,6 +82,19 @@ if(ANDROID)
     add_compile_options(-fsigned-char)
 endif()
 
+# The guest's registers in one thread-local block rather than a variable each
+# (src/kernel/recomp_regs.h says why): for Android, whose engine is a shared
+# library, where every thread-local variable a function touches costs a call
+# to find it. Anywhere else it can be tried with -DJSRF_REGS_BLOCK=ON.
+if(ANDROID)
+    option(JSRF_REGS_BLOCK "Guest registers in one thread-local block" ON)
+else()
+    option(JSRF_REGS_BLOCK "Guest registers in one thread-local block" OFF)
+endif()
+if(JSRF_REGS_BLOCK)
+    add_compile_definitions(RECOMP_REGS_BLOCK=1)
+endif()
+
 # The runtime: everything in this repository outside port/ and launcher/.
 add_subdirectory("${JSRF_REPO}" "${CMAKE_BINARY_DIR}/xboxrecomp")
 
@@ -211,6 +224,36 @@ if(IOS)
         "-framework Foundation")
 endif()
 target_compile_definitions(jsrf_recomp PRIVATE JSRF_VERSION="${JSRF_VERSION}")
+if(JSRF_REGS_BLOCK)
+    # The generated recomp_types.h declares a variable for each register. A
+    # copy without those lines, including recomp_regs.h instead, is included
+    # ahead of everything in the files that use it; the generated one that they
+    # then include themselves is skipped by its own include guard.
+    file(READ "${JSRF_GEN_DIR}/recomp_types.h" _types)
+    string(REGEX REPLACE "\nextern RECOMP_TLS [A-Za-z0-9_]+ g_[a-z0-9_]+(\\[8\\])?(, g_[a-z0-9_]+)*;[^\n]*"
+           "\n/* (recomp_regs.h) */" _types "${_types}")
+    string(REPLACE "#define RECOMP_TYPES_H\n"
+           "#define RECOMP_TYPES_H\n#include \"${JSRF_REPO}/src/kernel/recomp_regs.h\"\n" _types "${_types}")
+    string(FIND "${_types}" "\nextern RECOMP_TLS" _left)
+    string(FIND "${_types}" "src/kernel/recomp_regs.h" _there)
+    if(NOT _left EQUAL -1 OR _there EQUAL -1)
+        message(FATAL_ERROR "recomp_types.h is not laid out as JSRF_REGS_BLOCK expects "
+                            "(a register it does not know, or no RECOMP_TYPES_H guard)")
+    endif()
+    set(_regs_types "${CMAKE_CURRENT_BINARY_DIR}/gen_regs/recomp_types.h")
+    file(WRITE "${_regs_types}.new" "${_types}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_regs_types}.new" "${_regs_types}")
+    file(REMOVE "${_regs_types}.new")
+    unset(_types)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${JSRF_GEN_DIR}/recomp_types.h")
+    # RECOMP_GENERATED_CODE, which the generated files define before including
+    # the header (it names the registers eax, esp...), has to come first too.
+    set_source_files_properties(${JSRF_GEN_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-DRECOMP_GENERATED_CODE=;-include;${_regs_types}")
+    set_source_files_properties(recomp_manual.c PROPERTIES
+        COMPILE_OPTIONS "-include;${_regs_types}")
+    message(STATUS "Guest registers: one thread-local block")
+endif()
 target_link_libraries(jsrf_recomp PRIVATE xboxrecomp)
 target_include_directories(jsrf_recomp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

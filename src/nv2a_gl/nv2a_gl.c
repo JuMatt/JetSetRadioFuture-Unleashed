@@ -5261,7 +5261,9 @@ static const char *vc_debug_switch(void)
         /* the timeline probe: a draw's number, surface and vertex count */
         "TIMELINE",
         /* DXT textures decoded rather than handed over as they are */
-        "DXT", NULL
+        "DXT",
+        /* how a draw's vertices reach the device */
+        "STREAM", NULL
     };
     static char name[64];
     char **e;

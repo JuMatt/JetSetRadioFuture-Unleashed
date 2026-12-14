@@ -249,6 +249,49 @@ void xbox_nv2a_hurry(int on) { (void)on; }
 #endif
 
 /*
+ * The title and the GPU at the same time.
+ *
+ * On the console the flush bit above clears in well under a microsecond,
+ * whatever the GPU is drawing: KickOff hands the push buffer over and the
+ * title goes on to the next thing. Here it was cleared by the thread that
+ * draws, at the top of its loop, so a kick waited until everything kicked
+ * before it had been drawn. The two threads took turns: a frame cost the
+ * game's work and the drawing one after the other, on two cores of which one
+ * was always spinning -- with the guest lock held, so the sound's threads
+ * waited as well. In 99th Street's first square, 1020 draws a frame, the game
+ * thread spent 70% of its time there.
+ *
+ * With this on, the title's side does not wait for the bit at all (the
+ * wrappers on KickOff and the flush, port/recomp_manual.c), and what kept the
+ * two apart by accident is said properly instead:
+ *   - GET moves as the commands before it are drawn, not when PUT is seen.
+ *     D3D keeps its writes behind GET as the ring comes round; told early, it
+ *     could write over commands not read yet (nv2a_pb_scan_get).
+ *   - PUT is read after everything written before it (acquire), and a fence is
+ *     written after everything read before it (release, nv2a_pb_exec.c): the
+ *     title rewrites a dynamic buffer as soon as it sees its fence, and an Arm
+ *     core may otherwise put either in the other order.
+ *
+ * On for Android, where it was measured; RECOMP_NV2A_ASYNC=1 turns it on
+ * elsewhere, 0 off. Only with the pushbuffer executor: nothing else ever
+ * moves GET.
+ */
+int xbox_nv2a_async(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_ASYNC");
+#if defined(__ANDROID__)
+        on = e ? atoi(e) != 0 : 1;
+#else
+        on = e ? atoi(e) != 0 : 0;
+#endif
+        if (!getenv("RECOMP_PB_EXEC")) on = 0;
+    }
+    return on;
+}
+
+/*
  * NV2A busy-bit acknowledgement.
  *
  * D3D8 talks to the GPU through set-a-bit / wait-for-hardware-to-clear-it
@@ -333,6 +376,80 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
  */
 #define NV2A_USER_DMA_PUT 0x800040u
 #define NV2A_USER_DMA_GET 0x800044u
+
+/*
+ * Waiting for the GPU, running beside it.
+ *
+ * In turns, a fence the title asked about had nearly always passed: every kick
+ * had waited already. Side by side the title does get ahead -- every frame,
+ * where the drawing is the longer half -- and waits for a fence as it does on
+ * the console. D3D's own wait (sub_00191440) either spins on the semaphore,
+ * with the guest lock held, or asks for a software method and sleeps until the
+ * interrupt for it comes: six thousand emulated interrupts in ninety seconds
+ * of 99th Street, where there had been one, each through the path that froze
+ * the game for good before 0.5.10 whenever one was lost.
+ *
+ * So the wait is done here first: asleep, the guest lock given up as a kernel
+ * wait gives it up, woken by the executor as it writes the fence. D3D's
+ * then finds the fence passed and returns. Should the GPU run out of work with
+ * the fence still ahead, this returns and D3D does what it would have done.
+ * A wake-up cannot be lost for long: each sleep is a millisecond at most.
+ */
+#if !defined(_WIN32)
+static pthread_mutex_t s_fence_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_fence_cv = PTHREAD_COND_INITIALIZER;
+static int s_fence_waiting;
+static unsigned long s_fence_waits, s_fence_idle;
+
+void xbox_nv2a_fence_written(void)
+{
+    /* The fence is stored before this is read, and a waiter says it waits
+     * before it reads the fence: one of the two sees the other. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_fence_waiting, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&s_fence_mu);
+    pthread_cond_broadcast(&s_fence_cv);
+    pthread_mutex_unlock(&s_fence_mu);
+}
+
+void xbox_nv2a_fence_wait(const uint32_t *sem, uint32_t now, uint32_t t)
+{
+    extern int  xbox_guest_lock_drop(void);
+    extern void xbox_guest_lock_retake(int held);
+    const uint32_t *put, *get;
+    int held;
+    /* As D3D compares them: how far behind `now` each is. */
+#define FENCE_AHEAD() (now - t < now - __atomic_load_n(sem, __ATOMIC_ACQUIRE))
+    if (!g_nv2a_memory || !FENCE_AHEAD()) return;
+    put = (const uint32_t *)((const char *)g_nv2a_memory + NV2A_USER_DMA_PUT);
+    get = (const uint32_t *)((const char *)g_nv2a_memory + NV2A_USER_DMA_GET);
+    held = xbox_guest_lock_drop();
+    pthread_mutex_lock(&s_fence_mu);
+    s_fence_waits++;
+    __atomic_fetch_add(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+    while (FENCE_AHEAD()) {
+        struct timespec ts;
+        if (__atomic_load_n(get, __ATOMIC_ACQUIRE) == __atomic_load_n(put, __ATOMIC_ACQUIRE)) {
+            if (FENCE_AHEAD()) s_fence_idle++;
+            break;
+        }
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+        pthread_cond_timedwait(&s_fence_cv, &s_fence_mu, &ts);
+    }
+    __atomic_fetch_sub(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+    if ((s_fence_waits & (s_fence_waits - 1)) == 0 && s_fence_waits >= 1024)
+        fprintf(stderr, "  [NV2A] the title waited for the GPU %lu times so far (%lu left to D3D)\n",
+                s_fence_waits, s_fence_idle);
+    pthread_mutex_unlock(&s_fence_mu);
+    xbox_guest_lock_retake(held);
+#undef FENCE_AHEAD
+}
+#else
+void xbox_nv2a_fence_written(void) { }
+void xbox_nv2a_fence_wait(const uint32_t *sem, uint32_t now, uint32_t t) { (void)sem; (void)now; (void)t; }
+#endif
 
 /*
  * Free-running counters in the MCPX aperture.
@@ -827,6 +944,11 @@ static DWORD WINAPI nv2a_keeper_thread(LPVOID param)
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
+    if (xbox_nv2a_async()) {
+        extern void nv2a_pb_scan_get(volatile uint32_t *);
+        nv2a_pb_scan_get((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET));
+        fprintf(stderr, "  [NV2A] the title and the GPU run side by side (RECOMP_NV2A_ASYNC=0: in turns)\n");
+    }
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         s_ack_top_ms = (long long)GetTickCount64();
         vblank_intr_tick(regs);
@@ -870,7 +992,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             volatile uint32_t *get =
                 (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
-            if (*get != *put) {
+            /* Running beside the title, GET moves with the drawing instead
+             * (xbox_nv2a_async). */
+            if (!xbox_nv2a_async() && *get != *put) {
                 *get = *put;
             }
         }
@@ -893,7 +1017,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             static DWORD  last_put_ms;
             static uint32_t last_put;
             DWORD now_ms = GetTickCount();
-            uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+            uint32_t put = __atomic_load_n((uint32_t *)((char *)regs + NV2A_USER_DMA_PUT),
+                                           __ATOMIC_ACQUIRE);
             if (put != last_put || (now_ms - last_put_ms) > 2000) {
                 int idle = put == last_put, reported = 0;
                 /* Survey the segment the title just submitted, once. */
@@ -928,7 +1053,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                          * then from the jump's target to the new PUT. */
                         uint32_t from = XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu);
                         uint32_t to   = XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu);
-                        uint32_t j = nv2a_pb_scan(from, from + 0x20000u);
+                        /* (The title can be most of the ring ahead when it
+                         * runs beside this thread, so the tail can be, too;
+                         * it ends at the jump, which is there.) */
+                        uint32_t j = nv2a_pb_scan(from, from + (xbox_nv2a_async() ? 0x100000u : 0x20000u));
                         if (j) {
                             j = XBOX_CONTIG_BASE | (j & 0x0FFFFFFFu);
                             if (j < to) nv2a_pb_scan(j, to);
@@ -944,6 +1072,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     }
                 }
                 last_put = put; last_put_ms = now_ms;
+                if (xbox_nv2a_async())
+                    __atomic_store_n((uint32_t *)((char *)regs + NV2A_USER_DMA_GET), put,
+                                     __ATOMIC_RELEASE);
                 /* GET as well as PUT. A title that stops submitting has either
                  * finished or is spinning on the GPU catching up, and only GET
                  * tells those apart -- D3D waits for GET to reach PUT before it
@@ -972,6 +1103,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         fflush(stderr);
                     }
                 }
+            } else if (xbox_nv2a_async()) {
+                /* Nothing new: GET is PUT, also where the title set GET
+                 * itself (a channel started over). */
+                volatile uint32_t *get = (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+                if (*get != put) *get = put;
             }
         }
         if (s_nv2a_trace) {
@@ -1083,7 +1219,19 @@ uint32_t g_xbox_code_hi = 0;
 /* Global registers for recompiled code (via recomp_types.h) */
 /* Each guest thread's TIB. The first thread uses the one the loader built;
  * a spawned thread gets its own from xbox_AllocThreadTib(). */
+#if defined(RECOMP_REGS_BLOCK)
+/* Every guest register, in one variable (recomp_regs.h): the same starting
+ * values as the variables they are elsewhere, each explained where it is. */
+__thread struct RecompRegs g_recomp_regs __attribute__((aligned(64))) = {
+    .r_fs_base = XBOX_TIB_MAIN,
+    .r_fp_control_word = 0x037Fu,
+    .r_mxcsr = 0x1F80u,
+    .r_fp_cc = 0x4000,
+    .r_eflags = 0x00000202u,
+};
+#else
 RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+#endif
 
 /* The shape of the TLS block the loader built, so a new thread can be
  * given one just like it: where the initialised image data starts, how
@@ -1091,8 +1239,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
  * at is. Zero total means the image had no TLS directory. */
 static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
 
+#if !defined(RECOMP_REGS_BLOCK)
 RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
 RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
+#endif
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -1237,6 +1387,7 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
 #endif
 
 /* SEH frame pointer bridge (see recomp_types.h for explanation) */
+#if !defined(RECOMP_REGS_BLOCK)
 RECOMP_TLS uint32_t g_seh_ebp = 0;
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top = 0;
@@ -1250,6 +1401,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
 /* Defined below, with the other guest registers. */
 extern RECOMP_TLS uint32_t g_ebp;
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+#endif
 
 /* ---- non-local jumps ---------------------------------------------------
  *
@@ -1433,6 +1585,7 @@ void xbox_WatchdogStart(void)
 }
 
 /* SSE. 128 bits of architectural state, per-thread like the rest. */
+#if !defined(RECOMP_REGS_BLOCK)
 RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
 RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
 RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
@@ -1452,6 +1605,7 @@ RECOMP_TLS int g_df = 0;
 /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
  * always set and IF is on, as in any guest thread the kernel schedules. */
 RECOMP_TLS uint32_t g_eflags = 0x00000202u;
+#endif
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};

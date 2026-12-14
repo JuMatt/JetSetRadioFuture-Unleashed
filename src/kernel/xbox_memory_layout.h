@@ -193,6 +193,14 @@ uint32_t xbox_ContiguousBlockSize(uint32_t xbox_va);
 uint32_t xbox_ContiguousBlockSerial(uint32_t xbox_va);
 /* Wake the NV2A acknowledgement thread now (D3D KickOff). */
 void xbox_nv2a_kick(void);
+/* 1: the title's thread runs on while the GPU thread draws (RECOMP_NV2A_ASYNC;
+ * see xbox_memory_layout.c). */
+int xbox_nv2a_async(void);
+/* Wait, asleep and without the guest lock, until the fence at sem has reached
+ * t (now: the last one handed out), or the GPU has nothing left to run. */
+void xbox_nv2a_fence_wait(const uint32_t *sem, uint32_t now, uint32_t t);
+/* The pushbuffer executor wrote a fence. */
+void xbox_nv2a_fence_written(void);
 void xbox_nv2a_hurry(int on);
 /* Completes a pending vblank acknowledgement now; for the renderer's frame
  * pacing, which sleeps on the thread that normally does it. */
@@ -368,7 +376,11 @@ typedef union RecompXmm {
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
 #define XBOX_TIB_MAIN       0x00001000
+#if defined(RECOMP_REGS_BLOCK)
+#include "recomp_regs.h"     /* every guest register, in one variable */
+#else
 extern RECOMP_TLS uint32_t g_fs_base;
+#endif
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     0x00780000

@@ -43,6 +43,12 @@ Android-specific choices, all in `port/` and `launcher/android/`:
   the engine was written and tested, and unsigned in the Arm ABI Android uses.
 - `-Wl,-Bsymbolic`: the game's functions call one another directly, not
   through the PLT, as they would in an executable.
+- `JSRF_REGS_BLOCK` (on for Android in `port/CMakeLists.txt`): the guest's
+  registers in one thread-local variable (`src/kernel/recomp_regs.h`). In a
+  shared library each thread-local variable costs a call to find it.
+- The game's thread runs beside the GPU thread instead of waiting for it at
+  every kick (`xbox_nv2a_async` in `src/kernel/xbox_memory_layout.c`;
+  `RECOMP_NV2A_ASYNC=1` turns it on elsewhere).
 - The runtime reads some of its settings in constructors, before `main`: on
   Android they are set by a constructor of priority 101 in
   `jsrf_android.c`, which runs before the others in `libmain.so`.

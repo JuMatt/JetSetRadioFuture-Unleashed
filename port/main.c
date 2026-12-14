@@ -118,6 +118,7 @@ int recomp_dispatch_init(void);
  * host side then writes g_esp somewhere the generated code never reads, so the
  * guest starts with every register at zero and faults immediately, having
  * apparently ignored the setup that visibly ran. */
+#if !defined(RECOMP_REGS_BLOCK)    /* else one block: src/kernel/recomp_regs.h */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
 extern RECOMP_TLS uint32_t g_seh_ebp;
@@ -131,6 +132,7 @@ extern RECOMP_TLS uint16_t g_fp_control_word;
 extern RECOMP_TLS int g_fp_cmp;
 extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
 extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ── XBE Constants ─────────────────────────────────────────── */

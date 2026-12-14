@@ -183,6 +183,21 @@ void nv2a_pb_scan_report(void)
  */
 static uint32_t s_tot_calls, s_tot_returns;
 static int s_in_sub;
+
+/*
+ * Where the GPU is, as it goes (xbox_nv2a_async, xbox_memory_layout.c): GET
+ * moves with the walk, every 256 bytes or at the end of a longer run of
+ * words, and everything before it has been drawn.
+ *
+ * Not only at the end of a segment. Where D3D waits for room it writes a
+ * software method into commands handed over already and sleeps until it is
+ * raised -- if GET says the GPU is still 32 KB or more short of it; nearer, it
+ * spins instead. A GET that lags by a whole segment would say "far" of a place
+ * already passed, and that sleep would never end. The longest run of words is
+ * 8 KB, well inside those 32.
+ */
+static volatile uint32_t *s_get;
+void nv2a_pb_scan_get(volatile uint32_t *get) { s_get = get; }
 static uint32_t pb_walk_sub(uint32_t target_va);
 
 uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
@@ -216,8 +231,14 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     if (end_va - start_va > 0x400000u)        /* a sane single-frame bound */
         end_va = start_va + 0x400000u;
 
+    uint32_t told = va;
     while (va < end_va && words < 0x100000u) {
-        uint32_t w = *(const uint32_t *)(mem + va);
+        uint32_t w;
+        if (s_get && !s_in_sub && va - told >= 256u) {
+            told = va;
+            __atomic_store_n(s_get, va & 0x03FFFFFFu, __ATOMIC_RELEASE);
+        }
+        w = *(const uint32_t *)(mem + va);
         va += 4;
         words++;
 
